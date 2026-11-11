@@ -217,6 +217,11 @@ func (nd *Node) Rename(ctx context.Context, req *fuse.RenameRequest, destDir fs.
 		} else {
 			newLock1 = nd
 			newLock2 = destNode
+			// Always take the two in the same order, else A->B and B->A
+			// renames wait for each other forever.
+			if dstDirPath < srcDirPath {
+				newLock1, newLock2 = destNode, nd
+			}
 		}
 
 		if !first {
@@ -344,16 +349,16 @@ func (nd *Node) Attr(ctx context.Context, attr *fuse.Attr) (err error) {
 func (nd *Node) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.GetattrResponse) (err error) {
 
 	if trace(T_FUSE) {
-		tPrintf("%d Getattr(%s)", req.Header.ID, nd.Name)
+		tPrintf("%d Getattr(%s)", req.Header.ID, nd.nameLocked())
 		defer func() {
 			if err != nil {
-				tPrintf("%d Getattr(%s): %v", req.Header.ID, nd.Name, err)
+				tPrintf("%d Getattr(%s): %v", req.Header.ID, nd.nameLocked(), err)
 			} else {
-				tPrintf("%d Getattr(%s): %v", req.Header.ID, nd.Name, tJson(resp))
+				tPrintf("%d Getattr(%s): %v", req.Header.ID, nd.nameLocked(), tJson(resp))
 			}
 		}()
 	}
-	if nd.Deleted {
+	if nd.Deleted.Load() {
 		err = fuse.Errno(syscall.ESTALE)
 		return
 	}
@@ -392,7 +397,7 @@ func (nd *Node) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fus
 			err = fuse.Errno(syscall.ESTALE)
 		} else {
 			// All well, build fuse.Attr.
-			nd.Dnode = dnode
+			nd.setDnode(dnode)
 			mode := FS.fileMode
 			ctime, mtime := getCMtime(nd.Ctime, nd.Mtime)
 			atime := nd.Atime
@@ -447,6 +452,7 @@ func (nd *Node) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.
 	nd.Lock()
 	nn := nd.getNode(req.Name)
 	valid := nn != nil && nn.statInfoFresh()
+	dirPath := nd.getPath()
 	nd.Unlock()
 	if valid {
 		rn = nn
@@ -454,7 +460,7 @@ func (nd *Node) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.
 	}
 
 	// need to call stat
-	path := joinPath(nd.getPath(), req.Name)
+	path := joinPath(dirPath, req.Name)
 	dnode, err := dav.Stat(ctx, path)
 
 	if err == nil {
@@ -473,12 +479,12 @@ func (nd *Node) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.
 
 func (nd *Node) ReadDirAll(ctx context.Context) (dd []fuse.Dirent, err error) {
 	if trace(T_FUSE) {
-		tPrintf("- ReaddirAll(%s)", nd.Name)
+		tPrintf("- ReaddirAll(%s)", nd.nameLocked())
 		defer func() {
 			if err != nil {
-				tPrintf("- ReadDirAll(%s): %v", nd.Name, err)
+				tPrintf("- ReadDirAll(%s): %v", nd.nameLocked(), err)
 			} else {
-				tPrintf("- ReadDirAll(%s): %d entries", nd.Name, len(dd))
+				tPrintf("- ReadDirAll(%s): %d entries", nd.nameLocked(), len(dd))
 			}
 		}()
 	}
@@ -487,7 +493,9 @@ func (nd *Node) ReadDirAll(ctx context.Context) (dd []fuse.Dirent, err error) {
 	}
 	defer nd.decIoRef()
 
+	nd.Lock()
 	path := nd.getPath()
+	nd.Unlock()
 	dirs, err := dav.Readdir(ctx, path, true)
 	if err != nil {
 		return
@@ -565,7 +573,10 @@ func (nd *Node) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.
 		err = fuse.EEXIST
 	}
 	if err == nil {
-		dnode, err := dav.Stat(ctx, path)
+		// Assign to the named result: ":=" here used to shadow err, so a
+		// failed Stat after a successful PUT returned (nil, nil) to the kernel.
+		var dnode Dnode
+		dnode, err = dav.Stat(ctx, path)
 		nd.Lock()
 		if err == nil {
 			n := nd.addNode(dnode, true)
@@ -585,7 +596,7 @@ func (nd *Node) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.
 
 func (nd *Node) Forget() {
 	if trace(T_FUSE) {
-		tPrintf("Forget(%s)", nd.Name)
+		tPrintf("Forget(%s)", nd.nameLocked())
 	}
 	// The kernel only calls Forget() once its own refcount for this node
 	// hits zero, so a non-zero RefCount here should never happen. A
@@ -599,6 +610,7 @@ func (nd *Node) Forget() {
 	nd.Lock()
 	ioRef, metaRef := nd.RefCount[RefIO], nd.RefCount[RefMeta]
 	numChildren := len(nd.Child)
+	name := nd.Name
 	nd.forgetNode()
 	nd.Unlock()
 
@@ -608,14 +620,14 @@ func (nd *Node) Forget() {
 	// mutex hostage for every other FUSE operation.
 	if ioRef != 0 || metaRef != 0 {
 		tPrintf("Forget(%s): WARNING refcount not zero (io=%d meta=%d)",
-			nd.Name, ioRef, metaRef)
+			name, ioRef, metaRef)
 	}
 	// Expected and frequent (see above), so only with -T fuse: with a trace
 	// file but no trace options (tracefile=) the unconditional messages
 	// reach the file, and this one would make it grow without bound.
 	if numChildren != 0 && trace(T_FUSE) {
 		tPrintf("Forget(%s): %d children still present (expected under speculative caching, see comment above)",
-			nd.Name, numChildren)
+			name, numChildren)
 	}
 }
 
@@ -627,19 +639,21 @@ func (nd *Node) ftruncate(ctx context.Context, size uint64, id fuse.RequestID) (
 		return
 	}
 	path := nd.getPath()
+	curSize := nd.Size
 	nd.Unlock()
 	if size == 0 {
-		if nd.Size > 0 {
+		if curSize > 0 {
 			_, err = dav.Put(ctx, path, []byte{}, false, false)
 		}
-	} else if size > nd.Size {
+	} else if size > curSize {
 		_, err = dav.PutRange(ctx, path, []byte{0}, int64(size - 1), false, false)
-	} else if size != nd.Size {
+	} else if size != curSize {
 		err = fuse.ERANGE
 	}
 	nd.Lock()
 	if err == nil {
 		nd.Size= size
+		nd.ETag = "" // changed by our own write; see Write
 	}
 	nd.decMetaRef()
 	nd.Unlock()
@@ -648,16 +662,16 @@ func (nd *Node) ftruncate(ctx context.Context, size uint64, id fuse.RequestID) (
 
 func (nd *Node) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) (err error) {
 	if trace(T_FUSE) {
-		tPrintf("%d Setattr(%s, %s)", req.Header.ID, nd.Name, tJson(req))
+		tPrintf("%d Setattr(%s, %s)", req.Header.ID, nd.nameLocked(), tJson(req))
 		defer func() {
 			if err != nil {
-				tPrintf("%d Setattr(%s): %v", req.Header.ID, nd.Name, err)
+				tPrintf("%d Setattr(%s): %v", req.Header.ID, nd.nameLocked(), err)
 			} else {
-				tPrintf("%d Setattr(%s): OK", req.Header.ID, nd.Name)
+				tPrintf("%d Setattr(%s): OK", req.Header.ID, nd.nameLocked())
 			}
 		}()
 	}
-	if nd.Deleted {
+	if nd.Deleted.Load() {
 		err = fuse.Errno(syscall.ESTALE)
 		return
 	}
@@ -668,7 +682,7 @@ func (nd *Node) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fus
 	if attrSet(v, invalid) {
 		if trace(T_FUSE) {
 			tPrintf("%d Setattr(%s): invalid attributes (mode %d, invalid %d)",
-				req.Header.ID, nd.Name, v, invalid)
+				req.Header.ID, nd.nameLocked(), v, invalid)
 		}
 		return fuse.EPERM
 	}
@@ -733,6 +747,8 @@ func (nd *Node) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fus
 }
 
 func (nf *Node) Readlink(ctx context.Context, req *fuse.ReadlinkRequest) (string, error) {
+	nf.Lock()
+	defer nf.Unlock()
 	if !nf.IsLink {
 		return "", fuse.Errno(syscall.EINVAL)
 	}
@@ -741,14 +757,14 @@ func (nf *Node) Readlink(ctx context.Context, req *fuse.ReadlinkRequest) (string
 
 func (nf *Node) Fsync(ctx context.Context, req *fuse.FsyncRequest) (err error) {
 	if trace(T_FUSE) {
-		tPrintf("%d Fsync(%s)", req.Header.ID, nf.Name)
+		tPrintf("%d Fsync(%s)", req.Header.ID, nf.nameLocked())
 		defer func() {
 			if err != nil {
-				tPrintf("%d Fsync(%s): %v", req.Header.ID, nf.Name, err)
+				tPrintf("%d Fsync(%s): %v", req.Header.ID, nf.nameLocked(), err)
 			}
 		}()
 	}
-	if nf.Deleted {
+	if nf.Deleted.Load() {
 		err = fuse.Errno(syscall.ESTALE)
 		return
 	}
@@ -783,16 +799,16 @@ func (h *fileHandle) Release(ctx context.Context, req *fuse.ReleaseRequest) erro
 
 func (nf *Node) read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse, ra *raState) (err error) {
 	if trace(T_FUSE) {
-		tPrintf("%d Read(%s, %d, %d)", req.Header.ID, nf.Name, req.Offset, req.Size)
+		tPrintf("%d Read(%s, %d, %d)", req.Header.ID, nf.nameLocked(), req.Offset, req.Size)
 		defer func() {
 			if err != nil {
-				tPrintf("%d Read(%s): %v", req.Header.ID, nf.Name, err)
+				tPrintf("%d Read(%s): %v", req.Header.ID, nf.nameLocked(), err)
 			} else {
-				tPrintf("%d Read(%s): %d bytes", req.Header.ID, nf.Name, len(resp.Data))
+				tPrintf("%d Read(%s): %d bytes", req.Header.ID, nf.nameLocked(), len(resp.Data))
 			}
 		}()
 	}
-	if nf.Deleted {
+	if nf.Deleted.Load() {
 		err = fuse.Errno(syscall.ESTALE)
 		return
 	}
@@ -834,7 +850,7 @@ func (nf *Node) read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.Read
 		// Renamed while we were reading: the old path is gone, the node
 		// is not. Once more with the new path. Removed: say so.
 		nf.Lock()
-		deleted, moved := nf.Deleted, nf.getPath() != path
+		deleted, moved := nf.Deleted.Load(), nf.getPath() != path
 		nf.Unlock()
 		if deleted {
 			return fuse.Errno(syscall.ESTALE)
@@ -847,16 +863,16 @@ func (nf *Node) read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.Read
 
 func (nf *Node) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) (err error) {
 	if trace(T_FUSE) {
-		tPrintf("%d Write(%s, %d, %d)", req.Header.ID, nf.Name, req.Offset, len(req.Data))
+		tPrintf("%d Write(%s, %d, %d)", req.Header.ID, nf.nameLocked(), req.Offset, len(req.Data))
 		defer func() {
 			if err != nil {
-				tPrintf("%d Write(%s): %v", req.Header.ID, nf.Name, err)
+				tPrintf("%d Write(%s): %v", req.Header.ID, nf.nameLocked(), err)
 			} else {
-				tPrintf("%d Write(%s): %d bytes", req.Header.ID, nf.Name, len(req.Data))
+				tPrintf("%d Write(%s): %d bytes", req.Header.ID, nf.nameLocked(), len(req.Data))
 			}
 		}()
 	}
-	if nf.Deleted {
+	if nf.Deleted.Load() {
 		err = fuse.Errno(syscall.ESTALE)
 		return
 	}
@@ -868,7 +884,9 @@ func (nf *Node) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.Wr
 		return
 	}
 	atomic.AddUint64(&nf.gen, 1)
+	nf.Lock()
 	path := nf.getPath()
+	nf.Unlock()
 	_, err = dav.PutRange(ctx, path, req.Data, req.Offset, false, false)
 	atomic.AddUint64(&nf.gen, 1)
 	if err == nil {
@@ -878,6 +896,10 @@ func (nf *Node) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.Wr
 		if sz > nf.Size {
 			nf.Size = sz
 		}
+		// Our own write changed the entity tag on the server. Keeping the
+		// old one would make the next read fail its If-Match (412, ESTALE)
+		// until a Getattr refreshed it. No tag means no If-Match.
+		nf.ETag = ""
 		nf.Unlock()
 	}
 	nf.decIoRef()
@@ -890,16 +912,19 @@ func (nf *Node) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.Open
 	write := req.Flags.IsReadWrite() || req.Flags.IsWriteOnly()
 
 	if trace(T_FUSE) {
-		tPrintf("%d Open(%s): trunc=%v read=%v write=%v", req.Header.ID, nf.Name, trunc, read, write)
+		tPrintf("%d Open(%s): trunc=%v read=%v write=%v", req.Header.ID, nf.nameLocked(), trunc, read, write)
 		defer func() {
 			if err != nil {
-				tPrintf("%d Open(%s): %v", req.Header.ID, nf.Name, err)
+				tPrintf("%d Open(%s): %v", req.Header.ID, nf.nameLocked(), err)
 			} else {
-				tPrintf("%d Open(%s): OK", req.Header.ID, nf.Name)
+				tPrintf("%d Open(%s): OK", req.Header.ID, nf.nameLocked())
 			}
 		}()
 	}
-	if nf.IsDir {
+	nf.Lock()
+	isDir := nf.IsDir
+	nf.Unlock()
+	if isDir {
 		handle = nf
 		return
 	}
@@ -907,28 +932,43 @@ func (nf *Node) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.Open
 	if err = nf.incIoRef(ctx, req.Header.ID); err != nil {
 		return
 	}
+	nf.Lock()
 	path := nf.getPath()
+	fresh := nf.statInfoFresh()
+	nf.Unlock()
 
-	// See if kernel cache is still valid.
-	dnode, err := dav.Stat(ctx, path)
-	if err == nil {
-		nf.Lock()
-		// Compare before taking over the new values; the other way round
-		// the answer was always "unchanged".
-		unchanged := dnode.Size == nf.Size && dnode.Mtime.Equal(nf.Mtime) && dnode.ETag == nf.ETag
-		nf.Dnode = dnode
-		nf.statInfoTouch()
-		if unchanged {
-			resp.Flags = fuse.OpenKeepCache
+	// A Lookup or Getattr stat'ed this file moments ago (the kernel does
+	// one just before every open): asking the server again costs a full
+	// round trip, 50 to 300 ms before the first byte of every film, for
+	// nothing. Whether the kernel's page cache is still valid cannot be
+	// decided then, so OpenKeepCache stays unset: the kernel drops its
+	// cache, which is the safe default. Reads still carry If-Match.
+	if !fresh {
+		// See if kernel cache is still valid.
+		var dnode Dnode
+		dnode, err = dav.Stat(ctx, path)
+		if err == nil {
+			nf.Lock()
+			// Compare before taking over the new values; the other way round
+			// the answer was always "unchanged".
+			unchanged := dnode.Size == nf.Size && dnode.Mtime.Equal(nf.Mtime) && dnode.ETag == nf.ETag
+			nf.setDnode(dnode)
+			nf.statInfoTouch()
+			if unchanged {
+				resp.Flags = fuse.OpenKeepCache
+			}
+			nf.Unlock()
 		}
-		nf.Unlock()
-
+	}
+	if err == nil {
 		// This is actually not called, truncating is
 		// done by calling Setattr with 0 size.
 		if trunc {
 			_, err = dav.Put(ctx, path, []byte{}, false, false)
 			if err == nil {
+				nf.Lock()
 				nf.Size = 0
+				nf.Unlock()
 			}
 		}
 	}

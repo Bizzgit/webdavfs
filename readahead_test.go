@@ -569,7 +569,7 @@ func TestReadAheadDeletedFileIsESTALE(t *testing.T) {
 	e := newRaEnv(t)
 	h := e.open()
 	e.node.Lock()
-	e.node.Deleted = true
+	e.node.Deleted.Store(true)
 	e.node.Unlock()
 	_, err := e.rdCtx(context.Background(), h, 0, 4096)
 	if !isErrno(err, syscall.ESTALE) {

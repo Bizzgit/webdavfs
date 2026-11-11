@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"sync/atomic"
 	"os"
 	"runtime/debug"
 	"runtime/pprof"
@@ -27,7 +28,7 @@ type Node struct {
 	DirCacheTime	time.Time
 	Inode		uint64
 	RefCount	[2]int
-	Deleted		bool
+	Deleted		atomic.Bool
 	Parent		*Node
 	Child		map[string]*Node
 	InUse		bool
@@ -118,7 +119,11 @@ func ctxWatch(ctx context.Context) (stop func()) {
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Under the mutex: otherwise the Broadcast can land between
+			// the waiter's ctx.Err() check and nodeCond.Wait() and be lost.
+			nodeMutex.Lock()
 			nodeCond.Broadcast()
+			nodeMutex.Unlock()
 		case <-done:
 		}
 	}()
@@ -132,7 +137,7 @@ func (nd *Node) addNode(d Dnode, really bool) *Node {
 			n.InUse = true
 		}
 		n.LastStat = time.Now()
-		n.Dnode = d
+		n.setDnode(d)
 		return n
 	}
 	nn := &Node {
@@ -155,7 +160,7 @@ func (nd *Node) delNode(name string) {
 	if n != nil {
 		// dbgPrintf("node: delNode %s @ %p from %s @ %p\n", n.Name, n, nd.Name, nd)
 		n.Name = n.Name + " (deleted)"
-		n.Deleted = true
+		n.Deleted.Store(true)
 		delete(nd.Child, name)
 	} else {
 		// dbgPrintf("node: delNode %s from %s @ %p: not found\n", name, nd.Name, nd)
@@ -281,11 +286,14 @@ func (de *Node) doesMeta() bool {
 func (de *Node) incIoRef(ctx context.Context, id fuse.RequestID) (err error) {
 	de.Lock()
 	defer de.Unlock()
-	stop := ctxWatch(ctx)
-	defer stop()
+	var stop func()
 	for de.doesMeta() {
 		if ctx.Err() != nil {
 			return EINTR
+		}
+		if stop == nil { // only start the watcher when we really wait
+			stop = ctxWatch(ctx)
+			defer stop()
 		}
 		de.waitCond()
 	}
@@ -309,12 +317,19 @@ func (de *Node) decIoRef() {
 // state (the meta ref, if already bumped) is rolled back before
 // returning EINTR, so a cancelled caller never leaks a held ref.
 func (de *Node) incMetaRef(ctx context.Context, id fuse.RequestID) error {
-	stop := ctxWatch(ctx)
-	defer stop()
+	var stop func()
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
 	// first wait for other meta operations
 	for de.doesMeta() {
 		if ctx.Err() != nil {
 			return EINTR
+		}
+		if stop == nil {
+			stop = ctxWatch(ctx)
 		}
 		de.waitCond()
 	}
@@ -328,6 +343,9 @@ func (de *Node) incMetaRef(ctx context.Context, id fuse.RequestID) error {
 			de.RefCount[RefMeta]--
 			nodeCond.Broadcast()
 			return EINTR
+		}
+		if stop == nil {
+			stop = ctxWatch(ctx)
 		}
 		de.waitCond()
 	}
@@ -350,3 +368,22 @@ func (de *Node) decMetaRef() {
 	// dbgPrintf("node: decMetaRef %s@%p: ref now %d\n", de.Name, de, de.RefCount[RefMeta])
 }
 
+
+// setDnode replaces the server-provided attributes. nd's mutex held.
+// Name stays (it is the map key); a Stat result has no Target/IsLink, so
+// keep those unless the new value knows better.
+func (nd *Node) setDnode(d Dnode) {
+	name, target, isLink := nd.Name, nd.Target, nd.IsLink
+	nd.Dnode = d
+	nd.Name = name
+	if d.Target == "" && target != "" {
+		nd.Target, nd.IsLink = target, isLink
+	}
+}
+
+// nameLocked returns the name for log lines.
+func (nd *Node) nameLocked() string {
+	nd.Lock()
+	defer nd.Unlock()
+	return nd.Name
+}

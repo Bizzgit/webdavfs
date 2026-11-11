@@ -95,3 +95,56 @@ func TestConcurrentLookupAndGetattrKeepTreeConsistent(t *testing.T) {
 		}
 	}
 }
+
+// A child below the root: getPath() walks Name and Parent, which used to be
+// read without the mutex while Lookup/Getattr/ReadDirAll replaced the whole
+// Dnode (Name, Target, times) of the same node. For the root getPath returns
+// early, so the first test above never exercised this.
+func TestConcurrentTwoLevelTreeKeepsNamesConsistent(t *testing.T) {
+	oldDav, oldFS, oldTime := dav, FS, statCacheTime
+	dav = propfindServer(t)
+	FS = &WebdavFS{dirMode: os.ModeDir | 0555, fileMode: 0444, blockSize: 4096}
+	statCacheTime = 0
+	t.Cleanup(func() { dav, FS, statCacheTime = oldDav, oldFS, oldTime })
+
+	root := &Node{Dnode: Dnode{IsDir: true}, Inode: 1, Child: map[string]*Node{}}
+	ctx := context.Background()
+	root.Lock()
+	dir := root.addNode(Dnode{Name: "dir", IsDir: true}, true)
+	root.Unlock()
+
+	var wg sync.WaitGroup
+	run := func(n int, f func(i int)) {
+		for w := 0; w < n; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; i < 60; i++ {
+					f(w*100 + i)
+				}
+			}(w)
+		}
+	}
+	run(6, func(i int) { // child lookups call dir.getPath()
+		dir.Lookup(ctx, &fuse.LookupRequest{Name: fmt.Sprintf("f%d", i%20)}, &fuse.LookupResponse{})
+	})
+	run(4, func(i int) { // dir.Getattr replaces dir.Dnode
+		dir.Getattr(ctx, &fuse.GetattrRequest{}, &fuse.GetattrResponse{})
+	})
+	run(4, func(i int) { // root.Lookup("dir") replaces dir.Dnode through addNode
+		root.Lookup(ctx, &fuse.LookupRequest{Name: "dir"}, &fuse.LookupResponse{})
+	})
+	run(2, func(i int) { // listing reads dir.getPath() and adds children
+		dir.ReadDirAll(ctx)
+	})
+	wg.Wait()
+
+	dir.Lock()
+	defer dir.Unlock()
+	if dir.Name != "dir" {
+		t.Errorf("directory lost its name: %q", dir.Name)
+	}
+	if got := dir.getPath(); got != "/dir" {
+		t.Errorf("getPath() = %q, want /dir", got)
+	}
+}

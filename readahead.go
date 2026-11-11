@@ -215,6 +215,10 @@ func (ra *raState) add(start int64, ver raVer) *raBlock {
 // for it when it is done.
 func (nf *Node) raFetch(ra *raState, b *raBlock, path string, prefetch bool) {
 	raBg.Add(1)
+	var name string
+	if trace(T_FUSE) {
+		name = nf.nameLocked()
+	}
 	go func() {
 		defer raBg.Done()
 		if prefetch {
@@ -222,13 +226,13 @@ func (nf *Node) raFetch(ra *raState, b *raBlock, path string, prefetch bool) {
 			statPrefetch.Add(1)
 		}
 		if trace(T_FUSE) {
-			tPrintf("readahead %s: fetch %d-%d", nf.Name, b.start, b.end)
+			tPrintf("readahead %s: fetch %d-%d", name, b.start, b.end)
 		}
 		data, err := nf.rangeIf(ra.ctx, path, b.start, int(b.bytes()), b.ver.etag)
 		if err == nil {
 			// The node may have been renamed or removed while we fetched.
 			nf.Lock()
-			if nf.Deleted || nf.getPath() != path {
+			if nf.Deleted.Load() || nf.getPath() != path {
 				err = errPathChanged
 			}
 			nf.Unlock()
