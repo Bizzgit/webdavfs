@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -28,10 +29,35 @@ var traceFile *os.File
 
 var traceChan = make(chan string, 8)
 
+// There is one global traceChan, so there must be exactly one goroutine
+// reading it. Every traceOpts call used to start another reader and never
+// stopped the old ones: a line could be taken by a stale reader that wrote it
+// to an already replaced (or deleted) file, which made the trace file miss
+// lines and TestTraceOptsWithoutTraceOptions fail on repeated runs.
+var (
+	loggerMu   sync.Mutex
+	loggerStop chan struct{}
+	loggerDone chan struct{}
+)
+
 func startLogger (file *os.File, fileName string) {
+	loggerMu.Lock()
+	defer loggerMu.Unlock()
+	if loggerStop != nil {
+		close(loggerStop)
+		<-loggerDone
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	loggerStop, loggerDone = stop, done
 	go func() {
+		defer close(done)
 		for {
-			line := <-traceChan
+			var line string
+			select {
+			case line = <-traceChan:
+			case <-stop:
+				return
+			}
 
 			if file == traceFile {
 				// first check if file was unlinked-
