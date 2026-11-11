@@ -362,19 +362,29 @@ func (nd *Node) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fus
 		return
 	}
 
+	nd.Lock()
 	dnode := nd.Dnode
-	if !nd.statInfoFresh() {
-		path := nd.getPath()
-		if nd.IsDir {
-			path = addSlash(path)
-		}
+	fresh := nd.statInfoFresh()
+	path := nd.getPath()
+	if nd.IsDir {
+		path = addSlash(path)
+	}
+	nd.Unlock()
+	if !fresh {
 		dnode, err = dav.Stat(ctx, path)
 		if err == nil {
+			nd.Lock()
 			nd.statInfoTouch()
+			nd.Unlock()
 		}
 	}
 
 	if err == nil {
+
+		// The tree (Child maps, Dnode, LastStat) is only touched under
+		// the node mutex; invalidateThisNode deletes from maps.
+		// Released before decIoRef(), which takes the same mutex.
+		nd.Lock()
 
 		// Sanity check.
 		if nd.Name != "" && dnode.IsDir != nd.IsDir {
@@ -411,6 +421,7 @@ func (nd *Node) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fus
 				BlockSize: FS.blockSize,
 			}
 		}
+		nd.Unlock()
 	}
 	nd.decIoRef()
 	return
@@ -447,7 +458,14 @@ func (nd *Node) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.
 	dnode, err := dav.Stat(ctx, path)
 
 	if err == nil {
+		// The Stat above ran without the lock; addNode writes to the
+		// parent's Child map, which every other tree operation guards
+		// with the node mutex. Without it two concurrent Lookups on one
+		// directory hit "fatal error: concurrent map writes" and the
+		// whole mount dies.
+		nd.Lock()
 		node := nd.addNode(dnode, true)
+		nd.Unlock()
 		rn = node
 	}
 	return
@@ -548,6 +566,7 @@ func (nd *Node) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.
 	}
 	if err == nil {
 		dnode, err := dav.Stat(ctx, path)
+		nd.Lock()
 		if err == nil {
 			n := nd.addNode(dnode, true)
 			node = n
@@ -555,6 +574,7 @@ func (nd *Node) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.
 		} else {
 			nd.invalidateNode(req.Name)
 		}
+		nd.Unlock()
 	}
 	nd.Lock()
 	nd.decMetaRef()
