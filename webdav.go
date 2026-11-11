@@ -150,11 +150,95 @@ const (
 	// more than was asked for.
 	maxRetries      = 10
 	maxRetryDelay   = 30 * time.Second
-	maxPropFindBody = 64 << 20
+	maxPropFindBody = 16 << 20 // a 7000 entry listing is about 3 MB
+	// No WebDAV answer nests deeper than about ten levels.
+	maxPropFindDepth = 32
+	depthCheckMinBody = 256 << 10
+	// Parsing costs 25 to 70 times the body size in memory.
+	maxPropFindParses = 4
 	maxGetBody      = 64 << 20
 	dialTimeout     = 10 * time.Second
 	errorBodyDrain  = 4096
 )
+
+// propfindParses bounds how many PROPFIND answers are held and parsed at the
+// same time: a hostile server could otherwise make a burst of directory
+// listings cost gigabytes (encoding/xml allocates many times the body size).
+var propfindParses = make(chan struct{}, maxPropFindParses)
+
+// checkXMLDepth refuses documents that nest deeper than maxPropFindDepth,
+// before the expensive struct decoding. RawToken does the tokenising (quotes,
+// comments and CDATA included), so the count cannot be fooled by markup tricks,
+// and it stops at the first level that is too deep.
+func checkXMLDepth(b []byte) error {
+	dec := xml.NewDecoder(bytes.NewReader(b))
+	depth := 0
+	for {
+		tok, err := dec.RawToken()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth > maxPropFindDepth {
+				return errors.New("PROPFIND answer nests too deeply")
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
+}
+
+// readMultiStatus reads (size-limited) and parses a PROPFIND answer.
+func readMultiStatus(ctx context.Context, body io.Reader) (obj MultiStatus, err error) {
+	select {
+	case propfindParses <- struct{}{}:
+		defer func() { <-propfindParses }()
+	case <-ctx.Done():
+		err = ctx.Err()
+		return
+	}
+	contents, err := ioutil.ReadAll(io.LimitReader(body, maxPropFindBody+1))
+	if err != nil {
+		return
+	}
+	if len(contents) > maxPropFindBody {
+		err = errors.New("PROPFIND answer too large")
+		return
+	}
+	// A small answer cannot be a memory bomb (the blow-up is a fixed factor of
+	// the body size), and tokenising costs about as much as the parse itself,
+	// so the check is only worth it for large bodies.
+	if len(contents) > depthCheckMinBody {
+		if err = checkXMLDepth(contents); err != nil {
+			return
+		}
+	}
+	err = xml.Unmarshal(contents, &obj)
+	return
+}
+
+// validEntryName tells whether a name the server sent for a directory entry
+// can be used as a file name here. "." stands for the directory itself and is
+// handled by the caller. A hostile or broken server can send ".." (which
+// getPath would then follow out of the directory), names with control
+// characters (which break line based tools and logs) or names longer than
+// NAME_MAX (which the kernel refuses anyway).
+func validEntryName(name string) bool {
+	if name == ".." || len(name) > 255 {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
 
 // strongETag returns the entity tag if it can be used with If-Match.
 func strongETag(s string) string {
@@ -163,6 +247,23 @@ func strongETag(s string) string {
 		return ""
 	}
 	return s
+}
+
+// quoteETag turns the getetag property into the form the ETag and If-Match
+// headers use. Some servers (webdav-server-rs, for one) send the bare value
+// in the property but the quoted one in the header; the bare value is not a
+// valid entity tag, so strongETag would refuse it and no If-Match would ever
+// be sent. Weak tags (W/"...") are left alone: strongETag refuses those on
+// purpose.
+func quoteETag(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s[0] == '"' || strings.HasPrefix(s, "W/") {
+		return s
+	}
+	if strings.ContainsAny(s, "\"\r\n") {
+		return s // not a plain token; strongETag will refuse it
+	}
+	return `"` + s + `"`
 }
 
 // retryableMethod: only requests that can safely be sent twice. A write
@@ -232,14 +333,6 @@ func statusIsValid(resp *http.Response) bool {
 
 func statusIsRedirect(resp *http.Response) bool {
 	return resp.StatusCode / 100 == 3
-}
-
-func stripQuotes(s string) string {
-	l := len(s)
-	if l > 1 && s[0] == '"' && s [l-1] == '"' {
-		return s[1:l-1]
-	}
-	return s
 }
 
 func stripLastSlash(s string) string {
@@ -665,17 +758,7 @@ func (d *DavClient) PropFind(ctx context.Context, path string, depth int, props 
 		return
 	}
 
-	contents, err := ioutil.ReadAll(io.LimitReader(resp.Body, maxPropFindBody+1))
-	if err != nil {
-		return
-	}
-	if len(contents) > maxPropFindBody {
-		err = errors.New("PROPFIND answer too large")
-		return
-	}
-
-	obj := MultiStatus{}
-	err = xml.Unmarshal(contents, &obj)
+	obj, err := readMultiStatus(ctx, resp.Body)
 	if err != nil {
 		return
 	}
@@ -698,7 +781,7 @@ func (d *DavClient) PropFind(ctx context.Context, path string, depth int, props 
 			return
 		}
 		props := respTag.Propstat.Props
-		props.Etag = stripQuotes(props.Etag)
+		props.Etag = quoteETag(props.Etag)
 
 		// make sure collection hrefs end in '/'
 		if props.ResourceType_.Collection != nil {
@@ -768,6 +851,9 @@ func (d *DavClient) Readdir(ctx context.Context, path string, detail bool) (ret 
 			name = "."
 		}
 		if strings.Index(name, "/") >= 0 {
+			continue
+		}
+		if !validEntryName(name) {
 			continue
 		}
 		if name == "._.DS_Store" || name == ".DS_Store" {
